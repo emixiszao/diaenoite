@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<title>Dia e Noite - segundo plano</title>
+</head>
+<body>
+<script type="module">
+// Motor da extensão. Roda sempre em segundo plano (só no navegador do mestre executa).
+// O painel (index.html) manda comandos escrevendo em scene metadata; aqui eles são executados.
+//
+// Como funciona:
+//  - "Configurar X": tira uma foto (baseline) dos objetos; você mexe à vontade; no OK é salvo
+//    só o que mudou (antes/depois) + o que foi criado (ex.: aura).
+//  - Trocar para X: desfaz o outro estado e aplica X.
+import OBR, { buildShape } from "https://esm.sh/@owlbear-rodeo/sdk@3";
+
+const NS = "com.cris.diaenoite";
+const K = {
+  dia: NS + "/dia",
+  noite: NS + "/noite",
+  estado: NS + "/estado",   // "dia" | "noite" | ""
+  sessao: NS + "/sessao",   // "dia" | "noite" | ""  (configuração em andamento)
+  cmd: NS + "/cmd"
+};
+const MARCA_AURA = NS + "/aura";
+
+// propriedades que são salvas/restauradas
+const PROPS = ["visible", "locked", "disableHit", "layer", "position", "rotation", "scale", "style", "width", "height"];
+// fichas e coisas temporárias não entram (para não "teletransportar" personagens ao trocar)
+const IGNORAR = new Set(["CHARACTER", "MOUNT", "ATTACHMENT", "POINTER", "CONTROL", "POPOVER", "RULER"]);
+
+let isGM = false;
+let sessao = null;        // { estado, base: {id: props}, estadoAntes }
+let ultimoCmd = "";
+let fila = Promise.resolve();
+
+const clone = v => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+const igual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const rastreavel = it => !IGNORAR.has(it.layer);
+const pegar = it => { const o = {}; for (const k of PROPS) if (k in it) o[k] = clone(it[k]); return o; };
+const limpar = it => {
+  const o = clone(it);
+  for (const k of ["createdUserId", "lastModified", "lastModifiedUserId", "creationDate"]) delete o[k];
+  return o;
+};
+const aviso = (t, tipo = "INFO") => OBR.notification.show(t, tipo);
+const textoErro = e => e?.error?.message ?? e?.message ?? JSON.stringify(e);
+const getMeta = () => OBR.scene.getMetadata();
+const salvar = obj => OBR.scene.setMetadata(obj);
+const todos = () => OBR.scene.items.getItems();
+const NOMES = { dia: "DIA", noite: "NOITE" };
+
+// ---------- desfazer / aplicar uma configuração ----------
+async function desfazer(cfg) {
+  if (!cfg) return;
+  const existentes = new Set((await todos()).map(i => i.id));
+  const remover = (cfg.c || []).map(i => i.id).filter(id => existentes.has(id));
+  if (remover.length) await OBR.scene.items.deleteItems(remover);
+  const ids = Object.keys(cfg.m || {}).filter(id => existentes.has(id));
+  if (ids.length) {
+    await OBR.scene.items.updateItems(ids, lista => {
+      for (const it of lista) {
+        const a = cfg.m[it.id].a;
+        for (const k in a) it[k] = clone(a[k]);
+      }
+    });
+  }
+}
+
+async function aplicar(cfg) {
+  if (!cfg) return;
+  const existentes = new Set((await todos()).map(i => i.id));
+  const novos = (cfg.c || []).filter(i => !existentes.has(i.id)).map(clone);
+  if (novos.length) await OBR.scene.items.addItems(novos);
+  const ids = Object.keys(cfg.m || {}).filter(id => existentes.has(id));
+  if (ids.length) {
+    await OBR.scene.items.updateItems(ids, lista => {
+      for (const it of lista) {
+        const d = cfg.m[it.id].d;
+        for (const k in d) it[k] = clone(d[k]);
+      }
+    });
+  }
+}
+
+// ---------- DIA / NOITE ----------
+async function trocarPara(estado) {
+  const outro = estado === "dia" ? "noite" : "dia";
+  const m = await getMeta();
+  await desfazer(m[K[outro]]);
+  await aplicar(m[K[estado]]);
+  await salvar({ [K.estado]: estado });
+}
+
+// ---------- configuração ----------
+async function iniciarConfig(estado) {
+  if (sessao) return aviso("Já existe uma configuração em andamento. Clique em OK ou Cancelar.", "WARNING");
+  const m = await getMeta();
+  const cfg = m[K[estado]];
+  await desfazer(cfg);                       // volta ao ponto "sem este estado"
+  const base = {};
+  for (const it of await todos()) if (rastreavel(it)) base[it.id] = pegar(it);
+  sessao = { estado, base, estadoAntes: m[K.estado] || "" };
+  await aplicar(cfg);                        // mostra o que já estava salvo, para você continuar daí
+  await salvar({ [K.sessao]: estado });
+  aviso(`Configurando ${NOMES[estado]}: tudo que você fizer será salvo. Clique em OK ao terminar.`);
+}
+
+async function concluir() {
+  if (!sessao) return;
+  const m = {}, c = [];
+  for (const it of await todos()) {
+    if (!rastreavel(it)) continue;
+    const b = sessao.base[it.id];
+    if (!b) { c.push(limpar(it)); continue; }     // criado durante a configuração (ex.: aura)
+    const cur = pegar(it), a = {}, d = {};
+    for (const k of PROPS) if (!igual(cur[k], b[k])) { a[k] = b[k]; d[k] = cur[k]; }
+    if (Object.keys(d).length) m[it.id] = { a, d };
+  }
+  const estado = sessao.estado;
+  try {
+    await salvar({ [K[estado]]: { m, c }, [K.estado]: estado, [K.sessao]: "" });
+  } catch (e) {
+    return aviso("Não foi possível salvar (configuração grande demais?): " + textoErro(e), "ERROR");
+  }
+  sessao = null;
+  aviso(`${NOMES[estado]} salvo: ${Object.keys(m).length} objeto(s) alterado(s), ${c.length} criado(s).`, "SUCCESS");
+}
+
+async function cancelar() {
+  if (!sessao) return;
+  const { base, estadoAntes } = sessao;
+  const itens = await todos();
+  const criados = itens.filter(i => rastreavel(i) && !base[i.id]).map(i => i.id);
+  if (criados.length) await OBR.scene.items.deleteItems(criados);
+  const ids = itens.filter(i => base[i.id]).map(i => i.id);
+  if (ids.length) {
+    await OBR.scene.items.updateItems(ids, lista => {
+      for (const it of lista) for (const k in base[it.id]) it[k] = clone(base[it.id][k]);
+    });
+  }
+  sessao = null;
+  await salvar({ [K.sessao]: "" });
+  if (estadoAntes) await trocarPara(estadoAntes);
+  aviso("Configuração cancelada. Nada foi salvo.");
+}
+
+// ---------- ajudantes (usados durante a configuração) ----------
+async function fogs(ligar) {
+  if (!sessao) return;
+  const ids = (await todos()).filter(i => i.layer === "FOG" && i.type === "IMAGE").map(i => i.id);
+  if (!ids.length) return aviso("Nenhuma imagem na camada FOG.", "WARNING");
+  await OBR.scene.items.updateItems(ids, lista => { for (const it of lista) it.visible = ligar; });
+  aviso(`${ids.length} fog(s) ${ligar ? "ligada(s)" : "apagada(s)"}.`);
+}
+
+async function aura({ cor = "#27408b", op = 0.3, camada = "DRAWING" } = {}) {
+  if (!sessao) return;
+  const forma = buildShape()
+    .shapeType("RECTANGLE")
+    .width(60000).height(60000)
+    .position({ x: -30000, y: -30000 })
+    .fillColor(cor).fillOpacity(op)
+    .strokeColor(cor).strokeOpacity(0).strokeWidth(0)
+    .layer(camada)
+    .locked(true).disableHit(true)
+    .name("Aura")
+    .metadata({ [MARCA_AURA]: true })
+    .build();
+  await OBR.scene.items.addItems([forma]);
+  aviso("Aura adicionada.", "SUCCESS");
+}
+
+async function limparAuras() {
+  if (!sessao) return;
+  const ids = (await todos()).filter(i => i.metadata?.[MARCA_AURA]).map(i => i.id);
+  if (ids.length) await OBR.scene.items.deleteItems(ids);
+  aviso(ids.length ? "Auras removidas." : "Nenhuma aura para remover.");
+}
+
+// ---------- comandos vindos do painel ----------
+async function executar(c) {
+  const a = c.args || {};
+  switch (c.acao) {
+    case "dia":
+    case "noite":
+      if (sessao) return aviso("Termine a configuração (OK ou Cancelar) antes de trocar.", "WARNING");
+      return trocarPara(c.acao);
+    case "config":      return iniciarConfig(a.estado);
+    case "ok":          return concluir();
+    case "cancelar":    return cancelar();
+    case "fogs":        return fogs(!!a.ligar);
+    case "aura":        return aura(a);
+    case "limpar-aura": return limparAuras();
+  }
+}
+
+function agendar(c) {
+  fila = fila.then(() => executar(c)).catch(e => aviso("Erro: " + textoErro(e), "ERROR"));
+}
+
+OBR.onReady(async () => {
+  isGM = (await OBR.player.getRole()) === "GM";
+  OBR.player.onChange(p => { isGM = p.role === "GM"; });
+
+  const preparar = async pronta => {
+    if (!pronta) { sessao = null; return; }
+    const m = await getMeta();
+    ultimoCmd = m[K.cmd]?.id || "";
+    if (isGM && m[K.sessao]) {
+      await salvar({ [K.sessao]: "" });
+      aviso("Uma configuração ficou incompleta ao recarregar e não foi salva. Refaça se precisar.", "WARNING");
+    }
+  };
+  await preparar(await OBR.scene.isReady());
+  OBR.scene.onReadyChange(preparar);
+
+  OBR.scene.onMetadataChange(m => {
+    const c = m[K.cmd];
+    if (!isGM || !c || c.por !== OBR.player.id || c.id === ultimoCmd) return;
+    ultimoCmd = c.id;
+    agendar(c);
+  });
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+{
+  "name": "Dia e Noite",
+  "version": "1.0.0",
+  "manifest_version": 1,
+  "description": "Dois botões, DIA e NOITE: liga e desliga de uma vez as fogs (mapas de noite) e auras que você configurou para cada estado.",
+  "author": "@mestremxrpg no Youtube",
+  "icon": "https://emixiszao.github.io/diaenoite/icon.svg",
+  "background_url": "https://emixiszao.github.io/diaenoite/background.html",
+  "action": {
+    "title": "Dia e Noite",
+    "icon": "https://emixiszao.github.io/diaenoite/icon.svg",
+    "popover": "https://emixiszao.github.io/diaenoite/index.html",
+    "width": 320,
+    "height": 330
+  }
+}
